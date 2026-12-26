@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Crypto Scalping Scanner</title>
+<style>
+:root{--fondo:#101a2b;--panel:#1a2740;--texto:#e8eef8;--suave:#93a4c0;--sube:#2fc58c;--baja:#f0607a}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--fondo);color:var(--texto);font-family:system-ui,sans-serif;padding:calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 12px)}
+h1{font-size:18px}
+#estado{color:var(--suave);font-size:13px;margin:4px 0 10px}
+#monedas{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+button{background:var(--panel);color:var(--texto);border:0;border-radius:8px;padding:11px 0;font-size:14px}
+button.activa{background:var(--texto);color:var(--fondo);font-weight:600}
+#tiempos{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:8px}
+#precio{font-size:30px;font-weight:600;margin:12px 0 4px}
+#grafico{height:390px}
+h2{font-size:15px;margin:14px 0 6px}
+.zona{display:flex;justify-content:space-between;background:var(--panel);border-left:4px solid;padding:10px;margin-bottom:6px;font-size:14px}
+.r{border-color:var(--baja)}.s{border-color:var(--sube)}
+p.nota{color:var(--suave);font-size:12px;margin-top:10px}
+</style>
+</head>
+<body>
+<h1>Crypto Scalping Scanner</h1>
+<div id="estado">Cargando…</div>
+<div id="monedas"></div>
+<div id="tiempos"></div>
+<div id="precio">—</div>
+<div id="grafico"></div>
+<h2>Soportes y resistencias (<span id="temp">15 min</span>)</h2>
+<div id="zonas"></div>
+<p class="nota">Fuerza = número de veces que el precio giró en esa zona. Solo se usan velas cerradas. No es asesoramiento financiero.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const MONEDAS = ['BTC','ETH','SOL','XRP','ZEC','HYPE','BNB'];
+let moneda = 'BTC';
+const TIEMPOS = [['1h','1 h'],['30m','30 min'],['15m','15 min'],['5m','5 min'],['1m','1 min']];
+let intervalo = '15m';
+let lineas = [];
+let primeraCarga = true;
+const $ = id => document.getElementById(id);
+
+if (!window.LightweightCharts) {
+  $('estado').textContent = 'No se pudo cargar la librería del gráfico. Recarga la página.';
+}
+
+const grafico = LightweightCharts.createChart($('grafico'), {
+  autoSize: true,
+  layout: { background: { color: '#101a2b' }, textColor: '#93a4c0' },
+  grid: { vertLines: { color: '#1a2740' }, horzLines: { color: '#1a2740' } },
+  timeScale: { timeVisible: true, secondsVisible: false }
+});
+const velasSerie = grafico.addCandlestickSeries({
+  upColor: '#2fc58c', downColor: '#f0607a', borderVisible: false,
+  wickUpColor: '#2fc58c', wickDownColor: '#f0607a'
+});
+const emas = [[7,'#5b9dff'],[25,'#b58cff'],[120,'#f5a524']].map(([n,color]) => ({
+  n,
+  serie: grafico.addLineSeries({ color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false })
+}));
+
+MONEDAS.forEach(m => {
+  const b = document.createElement('button');
+  b.textContent = m;
+  b.onclick = () => { moneda = m; primeraCarga = true; marcar(); cargar(); };
+  $('monedas').appendChild(b);
+});
+TIEMPOS.forEach(([id, texto]) => {
+  const b = document.createElement('button');
+  b.textContent = texto;
+  b.dataset.id = id;
+  b.onclick = () => { intervalo = id; $('temp').textContent = texto; primeraCarga = true; marcar(); cargar(); };
+  $('tiempos').appendChild(b);
+});
+function marcar() {
+  [...$('tiempos').children].forEach(b => b.classList.toggle('activa', b.dataset.id === intervalo));
+  [...$('monedas').children].forEach(b => b.classList.toggle('activa', b.textContent === moneda));
+}
+
+async function pedirVelas(simbolo, temporalidad) {
+  const fuentes = [
+    ['Binance Futuros', 'https://fapi.binance.com/fapi/v1/klines'],
+    ['Binance Spot', 'https://data-api.binance.vision/api/v3/klines']
+  ];
+  for (const [nombre, url] of fuentes) {
+    try {
+      const res = await fetch(`${url}?symbol=${simbolo}&interval=${temporalidad}&limit=500`);
+      if (!res.ok) continue;
+      const datos = await res.json();
+      const velas = datos.map(k => ({
+        time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4]
+      }));
+      return { nombre, velas };
+    } catch (e) { /* probamos la siguiente fuente */ }
+  }
+  throw new Error('sin datos');
+}
+
+function calcularEMA(velas, n) {
+  const k = 2 / (n + 1);
+  let ema = velas[0].close;
+  return velas.map((v, i) => {
+    ema = v.close * k + ema * (1 - k);
+    return { time: v.time, value: ema };
+  }).slice(n);
+}
+
+// Un pivote es un máximo (o mínimo) que supera a las 4 velas de cada lado
+function buscarPivotes(velas) {
+  const pivotes = [];
+  const L = 4;
+  for (let i = L; i < velas.length - L; i++) {
+    const vecinas = velas.slice(i - L, i + L + 1);
+    if (velas[i].high === Math.max(...vecinas.map(v => v.high))) pivotes.push(velas[i].high);
+    if (velas[i].low === Math.min(...vecinas.map(v => v.low))) pivotes.push(velas[i].low);
+  }
+  return pivotes;
+}
+
+// Agrupa pivotes cercanos en zonas
+function buscarZonas(velas) {
+  const recientes = velas.slice(-100);
+  const rangoMedio = recientes.reduce((s, v) => s + v.high - v.low, 0) / recientes.length;
+  const grupos = [];
+  buscarPivotes(velas).sort((a, b) => a - b).forEach(p => {
+    const g = grupos[grupos.length - 1];
+    if (g && p - g[0] <= rangoMedio) g.push(p);
+    else grupos.push([p]);
+  });
+  return grupos
+    .filter(g => g.length >= 2)
+    .map(g => ({ precio: g.reduce((s, p) => s + p, 0) / g.length, toques: g.length }));
+}
+
+function decimales(p) { return p >= 100 ? 2 : p >= 1 ? 4 : 6; }
+function fuerza(t) { return t >= 5 ? 'Fuerte' : t >= 3 ? 'Media' : 'Débil'; }
+
+async function cargar() {
+  const pedida = moneda;
+  const marco = intervalo;
+  if (primeraCarga) $('estado').textContent = `Cargando ${pedida}…`;
+  try {
+    const { nombre, velas } = await pedirVelas(pedida + 'USDT', marco);
+    if (pedida !== moneda || marco !== intervalo) return;
+    const precio = velas[velas.length - 1].close;
+    const d = decimales(precio);
+    velasSerie.applyOptions({ priceFormat: { type: 'price', precision: d, minMove: 1 / 10 ** d } });
+    velasSerie.setData(velas);
+    emas.forEach(e => e.serie.setData(calcularEMA(velas, e.n)));
+
+    const zonas = buscarZonas(velas.slice(0, -1));
+    const resistencias = zonas.filter(z => z.precio > precio).slice(0, 3).reverse();
+    const soportes = zonas.filter(z => z.precio <= precio).slice(-3).reverse();
+
+    lineas.forEach(l => velasSerie.removePriceLine(l));
+    lineas = [];
+    $('zonas').innerHTML = '';
+    [[resistencias, 'r', 'Resistencia', '#f0607a'], [soportes, 's', 'Soporte', '#2fc58c']]
+      .forEach(([lista, clase, titulo, color]) => lista.forEach(z => {
+        lineas.push(velasSerie.createPriceLine({
+          price: z.precio, color, lineWidth: z.toques >= 5 ? 3 : 1, lineStyle: 2, title: titulo[0] + z.toques
+        }));
+        $('zonas').insertAdjacentHTML('beforeend',
+          `<div class="zona ${clase}"><span>${titulo} ${z.precio.toFixed(d)}</span><span>${fuerza(z.toques)} (${z.toques})</span></div>`);
+      }));
+    if (!lineas.length) $('zonas').textContent = 'No hay zonas claras ahora.';
+
+    $('precio').textContent = precio.toFixed(d);
+    $('estado').textContent = `${pedida}USDT, ${nombre}. Actualizado ${new Date().toLocaleTimeString('es')}`;
+    if (primeraCarga) {
+      grafico.timeScale().setVisibleLogicalRange({ from: velas.length - 80, to: velas.length + 5 });
+      primeraCarga = false;
+    }
+  } catch (e) {
+    if (pedida === moneda && marco === intervalo) $('estado').textContent = `No se pudo cargar ${pedida}. Revisa la conexión; se reintenta en 30 s.`;
+  }
+}
+
+marcar();
+cargar();
+setInterval(cargar, 30000);
+</script>
+</body>
+</html>
