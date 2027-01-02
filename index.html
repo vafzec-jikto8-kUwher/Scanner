@@ -16,6 +16,7 @@ button.activa{background:var(--texto);color:var(--fondo);font-weight:600}
 #tiempos{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:8px}
 #precio{font-size:30px;font-weight:600;margin:12px 0 4px}
 #grafico{height:390px}
+#analisis{background:var(--panel);border-radius:8px;padding:10px;margin:6px 0;font-size:14px;line-height:1.6}
 h2{font-size:15px;margin:14px 0 6px}
 .zona{display:flex;justify-content:space-between;background:var(--panel);border-left:4px solid;padding:10px;margin-bottom:6px;font-size:14px}
 .r{border-color:var(--baja)}.s{border-color:var(--sube)}
@@ -28,8 +29,9 @@ p.nota{color:var(--suave);font-size:12px;margin-top:10px}
 <div id="monedas"></div>
 <div id="tiempos"></div>
 <div id="precio">—</div>
+<div id="analisis"></div>
 <div id="grafico"></div>
-<h2>Soportes y resistencias (<span id="temp">15 min</span>)</h2>
+<h2>Soportes y resistencias (<span id="temp">5 min</span>)</h2>
 <div id="zonas"></div>
 <p class="nota">Fuerza = número de veces que el precio giró en esa zona. Solo se usan velas cerradas. No es asesoramiento financiero.</p>
 
@@ -38,7 +40,7 @@ p.nota{color:var(--suave);font-size:12px;margin-top:10px}
 const MONEDAS = ['BTC','ETH','SOL','XRP','ZEC','HYPE','BNB'];
 let moneda = 'BTC';
 const TIEMPOS = [['1h','1 h'],['30m','30 min'],['15m','15 min'],['5m','5 min'],['1m','1 min']];
-let intervalo = '15m';
+let intervalo = '5m';
 let lineas = [];
 let primeraCarga = true;
 const $ = id => document.getElementById(id);
@@ -135,6 +137,71 @@ function buscarZonas(velas) {
     .map(g => ({ precio: g.reduce((s, p) => s + p, 0) / g.length, toques: g.length }));
 }
 
+// Tendencia: compara los dos últimos máximos y los dos últimos mínimos
+function tendencia(velas) {
+  const L = 4, altos = [], bajos = [];
+  for (let i = L; i < velas.length - L; i++) {
+    const vecinas = velas.slice(i - L, i + L + 1);
+    if (velas[i].high === Math.max(...vecinas.map(v => v.high))) altos.push(velas[i].high);
+    if (velas[i].low === Math.min(...vecinas.map(v => v.low))) bajos.push(velas[i].low);
+  }
+  if (altos.length < 2 || bajos.length < 2) return 'Sin datos';
+  const [a1, a2] = altos.slice(-2), [b1, b2] = bajos.slice(-2);
+  if (a2 > a1 && b2 > b1) return 'Alcista';
+  if (a2 < a1 && b2 < b1) return 'Bajista';
+  return 'Lateral';
+}
+
+// Patrón que termina en la vela i
+function patron(velas, i) {
+  if (i < 7) return null;
+  const v = velas[i], p = velas[i - 1], q = velas[i - 2];
+  const cuerpo = x => Math.abs(x.close - x.open);
+  const verde = x => x.close > x.open;
+  const roja = x => x.close < x.open;
+  const media = velas.slice(i - 7, i).reduce((s, x) => s + cuerpo(x), 0) / 7;
+  const rango = v.high - v.low;
+  const arriba = v.high - Math.max(v.open, v.close);
+  const abajo = Math.min(v.open, v.close) - v.low;
+  const venDeCaida = p.close < velas[i - 6].close;
+  const venDeSubida = p.close > velas[i - 6].close;
+
+  if (roja(q) && cuerpo(q) > media && cuerpo(p) < cuerpo(q) * 0.4 && verde(v) && v.close > (q.open + q.close) / 2)
+    return { nombre: 'Morning Star', alcista: true };
+  if (verde(q) && cuerpo(q) > media && cuerpo(p) < cuerpo(q) * 0.4 && roja(v) && v.close < (q.open + q.close) / 2)
+    return { nombre: 'Evening Star', alcista: false };
+  if (roja(p) && verde(v) && v.open <= p.close && v.close >= p.open && cuerpo(v) > cuerpo(p) && cuerpo(v) > media)
+    return { nombre: 'Engulfing alcista', alcista: true };
+  if (verde(p) && roja(v) && v.open >= p.close && v.close <= p.open && cuerpo(v) > cuerpo(p) && cuerpo(v) > media)
+    return { nombre: 'Engulfing bajista', alcista: false };
+  if (rango > 0 && cuerpo(v) <= rango * 0.35) {
+    if (venDeCaida && abajo >= cuerpo(v) * 2 && arriba <= rango * 0.15) return { nombre: 'Hammer', alcista: true };
+    if (venDeSubida && arriba >= cuerpo(v) * 2 && abajo <= rango * 0.15) return { nombre: 'Shooting Star', alcista: false };
+  }
+  return null;
+}
+
+function analizar(velas) {
+  const cerradas = velas.slice(0, -1);
+  const marcas = [];
+  cerradas.forEach((v, i) => {
+    const p = patron(cerradas, i);
+    if (p) marcas.push({
+      time: v.time, position: p.alcista ? 'belowBar' : 'aboveBar',
+      color: p.alcista ? '#2fc58c' : '#f0607a', shape: p.alcista ? 'arrowUp' : 'arrowDown',
+      text: p.nombre.split(' ').map(x => x[0]).join('')
+    });
+  });
+  velasSerie.setMarkers(marcas.slice(-12));
+  const e7 = calcularEMA(cerradas, 7).at(-1).value;
+  const e25 = calcularEMA(cerradas, 25).at(-1).value;
+  const ultimo = patron(cerradas, cerradas.length - 1);
+  $('analisis').innerHTML =
+    `Tendencia: <b>${tendencia(cerradas)}</b><br>` +
+    `EMA 7/25: <b>preferencia ${e7 > e25 ? 'LONG' : 'SHORT'}</b><br>` +
+    `Última vela cerrada: <b>${ultimo ? ultimo.nombre : 'sin patrón'}</b>`;
+}
+
 function decimales(p) { return p >= 100 ? 2 : p >= 1 ? 4 : 6; }
 function fuerza(t) { return t >= 5 ? 'Fuerte' : t >= 3 ? 'Media' : 'Débil'; }
 
@@ -151,6 +218,7 @@ async function cargar() {
     velasSerie.setData(velas);
     emas.forEach(e => e.serie.setData(calcularEMA(velas, e.n)));
 
+    analizar(velas);
     const zonas = buscarZonas(velas.slice(0, -1));
     const resistencias = zonas.filter(z => z.precio > precio).slice(0, 3).reverse();
     const soportes = zonas.filter(z => z.precio <= precio).slice(-3).reverse();
